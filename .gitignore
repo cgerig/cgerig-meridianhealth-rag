@@ -1,0 +1,13 @@
+# Local secrets and environment
+.env
+*.env
+credentials*.json
+
+# Source data (not redistributed)
+data/*.pdf
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

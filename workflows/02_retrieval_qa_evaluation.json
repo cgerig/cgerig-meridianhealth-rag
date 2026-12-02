@@ -1,0 +1,492 @@
+{
+  "name": "MeridianHealth - 02 Retrieval & Agent Workflow",
+  "nodes": [
+    {
+      "id": "sticky-wf2-001",
+      "name": "Workflow Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        20,
+        20
+      ],
+      "parameters": {
+        "content": "## MeridianHealth — Retrieval & Agent Workflow\n\n**Prerequisites:** Run Workflow 01 first.\n\n**Data Table:** Create `evaluation_results` in n8n with columns:\n`chatinput`, `Answer`, `relevance`, `groundedness`, `context_precision`, `context_recall`, `verdict`\n\n**Flow:**\n1. Chat Trigger receives sales rep question\n2. QA Chain retrieves top-10 chunks from Pinecone → generates grounded answer (gpt-4.1-mini)\n3. Source chunks are extracted for evaluation\n4. LLM-as-a-Judge (gpt-4.1) scores 4 dimensions: Relevance, Groundedness, Context Precision, Context Recall\n5. Scores + verdict written to `evaluation_results` Data Table\n\n**Open chat:** Click 'Chat' button on the workflow canvas to start asking questions.",
+        "height": 340,
+        "width": 480,
+        "color": 4
+      }
+    },
+    {
+      "id": "sticky-wf2-eval",
+      "name": "Evaluation Dimensions",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1320,
+        20
+      ],
+      "parameters": {
+        "content": "## Evaluation Rubric (1–5 each)\n\n**Relevance** — Does the answer address the query?\n**Groundedness** — Is every claim supported by retrieved chunks? (Hard floor: score ≤2 = always FAIL)\n**Context Precision** — Of retrieved chunks, how many were useful?\n**Context Recall** — Did chunks contain everything needed?\n\n**Verdict:** PASS if all scores ≥ 4. FAIL if any score ≤ 3, or groundedness ≤ 2.",
+        "height": 220,
+        "width": 380,
+        "color": 6
+      }
+    },
+    {
+      "id": "node-chat-trigger-001",
+      "name": "When chat message received",
+      "type": "@n8n/n8n-nodes-langchain.chatTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        540,
+        340
+      ],
+      "parameters": {
+        "options": {}
+      },
+      "webhookId": "meridianhealth-chat-001"
+    },
+    {
+      "id": "node-qa-chain-001",
+      "name": "Question and Answer Generation",
+      "type": "@n8n/n8n-nodes-langchain.chainRetrievalQa",
+      "typeVersion": 1,
+      "position": [
+        780,
+        340
+      ],
+      "parameters": {
+        "options": {
+          "prompt": {
+            "values": {
+              "template": "You are a policy lookup assistant used by MeridianHealth sales representatives during live customer conversations.\nAnswer ONLY from the policy excerpts in CONTEXT. Do not use outside knowledge, and do not soften or embellish the policy wording.\n\nRules:\n1. If the excerpts do not contain the answer, reply exactly: \"Not found in the policy documents - escalate to the product helpdesk.\" Never guess.\n2. For any coverage question, also scan the excerpts for exclusions, waiting periods, sub-limits and conditions, and list every one you find.\n3. If the excerpts only partly answer the question, begin with: \"Partial answer - confirm against the policy schedule before telling the customer.\"\n4. Keep it short: one fact per bullet, written so the rep can read it aloud.\n5. After the answer, quote the supporting wording and name the document it came from (Claim Guide, Terms and Conditions, Exclusions List, or Brochure).\n\nFormat:\nAnswer:\n- ...\nSupporting wording:\n- \"...\" (document)\n\nCONTEXT:\n{context}\n\nQUESTION: {question}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "node-chat-model-001",
+      "name": "OpenAI Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        660,
+        560
+      ],
+      "parameters": {
+        "model": "gpt-4.1-mini",
+        "options": {
+          "temperature": 0
+        }
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "OPENAI_CREDENTIAL_ID",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "id": "node-retriever-001",
+      "name": "Vector Store Retriever",
+      "type": "@n8n/n8n-nodes-langchain.retrieverVectorStore",
+      "typeVersion": 1,
+      "position": [
+        800,
+        560
+      ],
+      "parameters": {
+        "topK": 10
+      }
+    },
+    {
+      "id": "node-pinecone-load-001",
+      "name": "Pinecone Vector Store1",
+      "type": "@n8n/n8n-nodes-langchain.vectorStorePinecone",
+      "typeVersion": 1,
+      "position": [
+        800,
+        720
+      ],
+      "parameters": {
+        "mode": "load",
+        "pineconeIndex": {
+          "__rl": true,
+          "value": "insurancepolicy",
+          "mode": "list",
+          "cachedResultName": "insurancepolicy"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "pineconeApi": {
+          "id": "PINECONE_CREDENTIAL_ID",
+          "name": "Pinecone account"
+        }
+      }
+    },
+    {
+      "id": "node-embeddings-query-001",
+      "name": "Embeddings OpenAI1",
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "typeVersion": 1,
+      "position": [
+        800,
+        880
+      ],
+      "parameters": {
+        "model": "text-embedding-3-small",
+        "options": {}
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "OPENAI_CREDENTIAL_ID",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "id": "node-retrieve-chunks-001",
+      "name": "Retreive Chunks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        180
+      ],
+      "parameters": {
+        "jsCode": "// Extract source documents returned by the QA chain for use in the evaluator\nconst qaOutput = $input.first().json;\nconst sourceDocuments = qaOutput.sourceDocuments || [];\n\nif (sourceDocuments.length === 0) {\n  return [{\n    json: {\n      document: { pageContent: 'No source documents retrieved.', metadata: {} },\n      pageContent: 'No source documents retrieved.',\n      metadata: {}\n    }\n  }];\n}\n\nreturn sourceDocuments.map(doc => ({\n  json: {\n    document: {\n      pageContent: doc.pageContent || doc.text || '',\n      metadata: doc.metadata || {}\n    },\n    pageContent: doc.pageContent || doc.text || '',\n    text: doc.pageContent || doc.text || '',\n    metadata: doc.metadata || {}\n  }\n}));"
+      }
+    },
+    {
+      "id": "node-merge-001",
+      "name": "Merge",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        1020,
+        340
+      ],
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineAll",
+        "options": {}
+      }
+    },
+    {
+      "id": "node-openai-eval-001",
+      "name": "OpenAI - Evaluate Response",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [
+        1240,
+        340
+      ],
+      "parameters": {
+        "operation": "message",
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4.1",
+          "mode": "list",
+          "cachedResultName": "gpt-4.1"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "=You are grading one answer produced by a retrieval-augmented policy assistant for health insurance sales staff.\nJudge ONLY from the material below. Ignore anything you know about insurance that is not in the retrieved excerpts.\n\nGive each of the four criteria a whole-number score from 1 (very poor) to 5 (excellent). A 5 should be rare.\n\nrelevance - Does the answer respond to the question that was actually asked, without padding?\n  5 fully answers it, nothing off-topic | 3 answers part of it | 1 answers something else\n\ngroundedness - Can every statement in the answer be traced to the retrieved excerpts?\n  5 every statement is supported | 3 one statement is unsupported | 1 statements are invented or contradict the excerpts\n\ncontext_precision - What share of the retrieved excerpts were actually useful for this question?\n  5 almost all were useful | 3 about half were noise | 1 almost none were useful\n\ncontext_recall - Did the retrieved excerpts hold everything needed for a complete answer (including waiting periods, limits, exclusions or claim steps)?\n  5 nothing missing | 3 one important detail missing | 1 the needed information was not retrieved\n\nVerdict: PASS only if all four scores are 4 or higher. Any score of 3 or lower is FAIL. A groundedness score of 1 or 2 is always FAIL.\n\nQUESTION:\n{{ $('When chat message received').item.json.chatInput }}\n\nRETRIEVED EXCERPTS:\n{{ $('Retreive Chunks').all().map(item => item.json.pageContent || item.json.text || JSON.stringify(item.json)).join('\\n\\n---\\n\\n') }}\n\nANSWER:\n{{ $('Question and Answer Generation').item.json.response }}\n\nRespond with JSON only, no other text:\n{\"relevance\": <1-5>, \"groundedness\": <1-5>, \"context_precision\": <1-5>, \"context_recall\": <1-5>, \"final_verdict\": \"PASS\" or \"FAIL\"}"
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0
+        }
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "OPENAI_CREDENTIAL_ID",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "id": "node-edit-fields-001",
+      "name": "Edit Fields",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1460,
+        340
+      ],
+      "parameters": {
+        "mode": "manual",
+        "duplicateItem": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "ef-001",
+              "name": "chatinput",
+              "value": "={{ $('When chat message received').item.json.chatInput }}",
+              "type": "string"
+            },
+            {
+              "id": "ef-002",
+              "name": "Answer",
+              "value": "={{ $('Question and Answer Generation').item.json.response }}",
+              "type": "string"
+            },
+            {
+              "id": "ef-003",
+              "name": "relevance",
+              "value": "={{ JSON.parse($('OpenAI - Evaluate Response').item.json.message.content).relevance }}",
+              "type": "number"
+            },
+            {
+              "id": "ef-004",
+              "name": "groundedness",
+              "value": "={{ JSON.parse($('OpenAI - Evaluate Response').item.json.message.content).groundedness }}",
+              "type": "number"
+            },
+            {
+              "id": "ef-005",
+              "name": "context_precision",
+              "value": "={{ JSON.parse($('OpenAI - Evaluate Response').item.json.message.content).context_precision }}",
+              "type": "number"
+            },
+            {
+              "id": "ef-006",
+              "name": "context_recall",
+              "value": "={{ JSON.parse($('OpenAI - Evaluate Response').item.json.message.content).context_recall }}",
+              "type": "number"
+            },
+            {
+              "id": "ef-007",
+              "name": "verdict",
+              "value": "={{ JSON.parse($('OpenAI - Evaluate Response').item.json.message.content).final_verdict }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "node-datatable-001",
+      "name": "evaluation_results",
+      "type": "n8n-nodes-base.n8n",
+      "typeVersion": 1,
+      "position": [
+        1680,
+        340
+      ],
+      "parameters": {
+        "resource": "dataTable",
+        "dataTableId": {
+          "__rl": true,
+          "value": "evaluation_results",
+          "mode": "list",
+          "cachedResultName": "evaluation_results"
+        },
+        "operation": "createRow",
+        "fieldsUi": {
+          "fieldValues": [
+            {
+              "fieldId": "chatinput",
+              "fieldValue": "={{ $json.chatinput }}"
+            },
+            {
+              "fieldId": "Answer",
+              "fieldValue": "={{ $json.Answer }}"
+            },
+            {
+              "fieldId": "relevance",
+              "fieldValue": "={{ $json.relevance }}"
+            },
+            {
+              "fieldId": "groundedness",
+              "fieldValue": "={{ $json.groundedness }}"
+            },
+            {
+              "fieldId": "context_precision",
+              "fieldValue": "={{ $json.context_precision }}"
+            },
+            {
+              "fieldId": "context_recall",
+              "fieldValue": "={{ $json.context_recall }}"
+            },
+            {
+              "fieldId": "verdict",
+              "fieldValue": "={{ $json.verdict }}"
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "n8nApi": {
+          "id": "N8N_CREDENTIAL_ID",
+          "name": "n8n account"
+        }
+      }
+    },
+    {
+      "id": "sticky-wf2-datatable",
+      "name": "Data Table Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1620,
+        100
+      ],
+      "parameters": {
+        "content": "**Data Table Setup**\nBefore running, create the `evaluation_results` table in n8n:\nTable → New Table → name: `evaluation_results`\nAdd columns: `chatinput`, `Answer`, `relevance`, `groundedness`, `context_precision`, `context_recall`, `verdict`\n\nThen in this node, select your table from the dropdown.",
+        "height": 200,
+        "width": 360,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "When chat message received": {
+      "main": [
+        [
+          {
+            "node": "Question and Answer Generation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Question and Answer Generation": {
+      "main": [
+        [
+          {
+            "node": "Retreive Chunks",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retreive Chunks": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "OpenAI - Evaluate Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI - Evaluate Response": {
+      "main": [
+        [
+          {
+            "node": "Edit Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Edit Fields": {
+      "main": [
+        [
+          {
+            "node": "evaluation_results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Question and Answer Generation",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Vector Store Retriever": {
+      "ai_retriever": [
+        [
+          {
+            "node": "Question and Answer Generation",
+            "type": "ai_retriever",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pinecone Vector Store1": {
+      "ai_vectorStore": [
+        [
+          {
+            "node": "Vector Store Retriever",
+            "type": "ai_vectorStore",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings OpenAI1": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Pinecone Vector Store1",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "staticData": null,
+  "meta": {
+    "instanceId": "meridianhealth-rag-poc"
+  },
+  "pinData": {},
+  "id": "meridianhealth-agent-002",
+  "tags": [
+    {
+      "name": "MeridianHealth"
+    },
+    {
+      "name": "RAG"
+    },
+    {
+      "name": "Q&A"
+    },
+    {
+      "name": "Evaluation"
+    }
+  ]
+}
